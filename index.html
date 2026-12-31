@@ -659,6 +659,132 @@
     return def;
   }
   function persistSave() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) {} }
+
+  // =====================================================================
+  // 跨应用账号（飞机大战 + 小陈商店共用 userId）与云端飞机币
+  // =====================================================================
+  const API_BASE = 'https://api.airplanewar.dpdns.org';
+  const USER_KEY = 'xc_user_id';
+  const SHARED_COOKIE = 'xc_user_id';
+
+  function readSharedCookie() {
+    try {
+      const m = document.cookie.match(/(?:^|;\s*)xc_user_id=([^;]+)/);
+      return m ? decodeURIComponent(m[1]) : '';
+    } catch (e) { return ''; }
+  }
+  function writeSharedCookie(id) {
+    try {
+      const host = location.hostname;
+      let domain = '';
+      if (host === 'airplanewar.dpdns.org' || /\.airplanewar\.dpdns\.org$/.test(host)) {
+        domain = '; domain=.airplanewar.dpdns.org';
+      }
+      document.cookie = SHARED_COOKIE + '=' + encodeURIComponent(id) +
+        '; path=/; max-age=31536000; SameSite=Lax' + domain;
+    } catch (e) {}
+  }
+  function generateUserId() {
+    try {
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        return 'u_' + window.crypto.randomUUID();
+      }
+    } catch (e) {}
+    return 'u_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+  }
+  function getUserId() {
+    let id = '';
+    try { id = localStorage.getItem(USER_KEY) || ''; } catch (e) {}
+    if (!id) id = readSharedCookie();
+    if (!id) id = generateUserId();
+    try { localStorage.setItem(USER_KEY, id); } catch (e) {}
+    if (readSharedCookie() !== id) writeSharedCookie(id);
+    return id;
+  }
+
+  async function apiRequest(path, options) {
+    const opts = options || {};
+    const headers = Object.assign({ Accept: 'application/json' }, opts.headers || {});
+    if (opts.body) headers['Content-Type'] = 'application/json';
+    let response;
+    try {
+      response = await fetch(API_BASE + path, {
+        method: opts.method || 'GET',
+        headers: headers,
+        body: opts.body,
+      });
+    } catch (e) {
+      throw Object.assign(new Error('network_error'), { status: 0, data: null });
+    }
+    let data = null;
+    try { data = await response.json(); } catch (e) {}
+    if (!response.ok) {
+      throw Object.assign(new Error((data && data.error) || ('HTTP ' + response.status)), {
+        status: response.status,
+        data: data,
+      });
+    }
+    return data;
+  }
+
+  async function syncFromServer() {
+    try {
+      const data = await apiRequest('/api/profile?userId=' + encodeURIComponent(getUserId()));
+      if (data && typeof data.plane_coins === 'number') {
+        save.coins = data.plane_coins;
+        persistSave();
+        refreshMenu();
+        if (screens && screens.shop && screens.shop.classList.contains('active')) renderShop();
+      }
+    } catch (e) {}
+  }
+
+  async function claimLevelReward(levelKey, amount) {
+    try {
+      return await apiRequest('/api/plane/reward', {
+        method: 'POST',
+        body: JSON.stringify({ userId: getUserId(), levelKey: levelKey, amount: amount }),
+      });
+    } catch (e) {
+      return { error: e.message || 'network_error', data: e.data || null };
+    }
+  }
+
+  async function spendPlaneCoins(amount) {
+    try {
+      return await apiRequest('/api/plane/spend', {
+        method: 'POST',
+        body: JSON.stringify({ userId: getUserId(), amount: amount }),
+      });
+    } catch (e) {
+      return { error: e.message || 'network_error', data: e.data || null };
+    }
+  }
+
+  async function settleLevelReward(levelKey, rw, coinEl) {
+    const result = await claimLevelReward(levelKey, rw.total);
+    if (result && !result.error) {
+      if (typeof result.plane_coins === 'number') {
+        save.coins = result.plane_coins;
+        persistSave();
+        refreshMenu();
+        if (screens && screens.shop && screens.shop.classList.contains('active')) renderShop();
+      }
+      if (result.rewarded) {
+        coinEl.innerHTML = COIN_SVG + ' +' + rw.total + ' 飞机币' +
+          (rw.diffBonus > 0 ? ' <span class="dim">（含难度奖励 +' + rw.diffBonus + '）</span>' : '');
+      } else {
+        coinEl.innerHTML = '<span class="dim">🔁 已通关关卡，不再获得飞机币</span>';
+      }
+    } else {
+      if (result && result.data && typeof result.data.plane_coins === 'number') {
+        save.coins = result.data.plane_coins;
+        persistSave();
+        refreshMenu();
+      }
+      coinEl.innerHTML = '<span class="dim">✈ 飞机币结算失败，请稍后重试</span>';
+    }
+  }
   function keyOf(w, l) { return w + '-' + l; }
   function starsAt(w, l) { return save.stars[keyOf(w, l)] || 0; }
   function isLevelUnlocked(w, l) {
@@ -1898,15 +2024,11 @@
     stopBGM();
     const stars = computeStars();
     const prev = starsAt(G.w, G.l);
-    const firstClear = prev === 0;
     const coinEl = document.getElementById('result-coins');
-    if (firstClear) {
-      const rw = calcCoinReward();
-      save.coins = (save.coins || 0) + rw.total;
-      coinEl.innerHTML = COIN_SVG + ' +' + rw.total + ' 飞机币' + (rw.diffBonus > 0 ? ' <span class="dim">（含难度奖励 +' + rw.diffBonus + '）</span>' : '');
-    } else {
-      coinEl.innerHTML = '<span class="dim">🔁 已通关关卡，不再获得飞机币</span>';
-    }
+    const rw = calcCoinReward();
+    const levelKey = 'w' + G.w + '-l' + G.l;
+    coinEl.innerHTML = COIN_SVG + ' 正在结算飞机币…';
+    settleLevelReward(levelKey, rw, coinEl);
     if (stars > prev) save.stars[keyOf(G.w, G.l)] = stars;
     save.best = Math.max(save.best || 0, G.score);
     // 根据难度决定是否把本关武器等级继承到下一关（简单/中等/困难 继承，困难以上清零）
@@ -2046,6 +2168,7 @@
   // 商店
   // =====================================================================
   let shopTab = 'skin';
+  let shopBusy = false;
   function renderShop() {
     const grid = document.getElementById('shop-grid');
     grid.innerHTML = '';
@@ -2063,7 +2186,7 @@
           '<div class="shop-desc">' + sk.desc + '</div>' +
           '<div class="shop-foot">' + (equipped ? '<span class="tag on">已装备</span>' : owned ? '<span class="tag">已拥有</span>' : '<span class="price">' + COIN_SVG + ' ' + sk.price + '</span>') + '</div>';
         drawSkinPreview(card.querySelector('canvas'), sk);
-        card.addEventListener('click', () => {
+        card.addEventListener('click', async () => {
           if (equipped) { toast('🎨 已装备：' + sk.name); return; }
           if (owned) {
             save.skin = sk.id; persistSave();
@@ -2071,13 +2194,23 @@
             renderShop();
             return;
           }
+          if (shopBusy) return;
           if ((save.coins || 0) < sk.price) { toast('✈ 飞机币不足，还差 ' + (sk.price - (save.coins || 0))); return; }
-          save.coins -= sk.price;
+          shopBusy = true;
+          const res = await spendPlaneCoins(sk.price);
+          shopBusy = false;
+          if (res.error || typeof res.plane_coins !== 'number') {
+            if (res.data && typeof res.data.plane_coins === 'number') { save.coins = res.data.plane_coins; persistSave(); }
+            toast(res.error === 'insufficient_plane_coins' ? '✈ 飞机币不足' : '✈ 扣除飞机币失败，请稍后重试');
+            renderShop(); refreshMenu();
+            return;
+          }
+          save.coins = res.plane_coins;
           save.skins.push(sk.id);
           save.skin = sk.id;
           persistSave();
           toast('🎉 购买并装备：' + sk.name);
-          renderShop();
+          renderShop(); refreshMenu();
         });
         grid.appendChild(card);
       });
@@ -2091,13 +2224,23 @@
           '<div class="shop-name">' + it.name + (cnt ? ' ×' + cnt : '') + '</div>' +
           '<div class="shop-desc">' + it.desc + '</div>' +
           '<div class="shop-foot"><span class="price">' + COIN_SVG + ' ' + it.price + '</span></div>';
-        card.addEventListener('click', () => {
+        card.addEventListener('click', async () => {
+          if (shopBusy) return;
           if ((save.coins || 0) < it.price) { toast('✈ 飞机币不足，还差 ' + (it.price - (save.coins || 0))); return; }
-          save.coins -= it.price;
+          shopBusy = true;
+          const res = await spendPlaneCoins(it.price);
+          shopBusy = false;
+          if (res.error || typeof res.plane_coins !== 'number') {
+            if (res.data && typeof res.data.plane_coins === 'number') { save.coins = res.data.plane_coins; persistSave(); }
+            toast(res.error === 'insufficient_plane_coins' ? '✈ 飞机币不足' : '✈ 扣除飞机币失败，请稍后重试');
+            renderShop(); refreshMenu();
+            return;
+          }
+          save.coins = res.plane_coins;
           save.inventory[it.id] = (save.inventory[it.id] || 0) + 1;
           persistSave();
           toast('🛒 已购买：' + it.name);
-          renderShop();
+          renderShop(); refreshMenu();
         });
         grid.appendChild(card);
       });
@@ -2356,8 +2499,10 @@
   // =====================================================================
   // 初始化
   // =====================================================================
+  getUserId();
   refreshMenu();
   renderWorlds();
+  syncFromServer();
   setTwoPlayerMode(false); // 默认单人
   // 恢复音乐选择并绑定切换
   const msEl = document.getElementById('music-select');
